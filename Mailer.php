@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CodeX\Mail;
 
 use InvalidArgumentException;
+use NoDiscard;
 use Random\RandomException;
 use RuntimeException;
 
@@ -14,12 +15,11 @@ use RuntimeException;
  */
 class Mailer
 {
-    private string $host;
-    private int $port;
-    private string $username;
-    private string $password;
-    private string $secure;
-    private int $timeout;
+    /**
+     * Символ перевода строки для SMTP и MIME (CRLF).
+     * Инициализируется через chr() для соблюдения правила одинарных кавычек.
+     */
+    private readonly string $crlf;
 
     /** @var resource|false|null */
     private mixed $socket = null;
@@ -37,20 +37,19 @@ class Mailer
     private array $headers = [];
     private string $charset = 'UTF-8';
 
+    /**
+     * Использование Constructor Property Promotion (PHP 8.0+) для сокращения кода
+     * и гарантии неизменяемости (readonly) конфигурационных параметров.
+     */
     public function __construct(
-        string $host,
-        int $port = 587,
-        string $username = '',
-        string $password = '',
-        string $secure = 'tls',
-        int $timeout = 30
+        private readonly string $host,
+        private readonly int $port = 587,
+        private readonly string $username = '',
+        private readonly string $password = '',
+        private readonly string $secure = 'tls',
+        private readonly int $timeout = 30
     ) {
-        $this->host = $host;
-        $this->port = $port;
-        $this->username = $username;
-        $this->password = $password;
-        $this->secure = $secure;
-        $this->timeout = $timeout;
+        $this->crlf = chr(13) . chr(10);
     }
 
     public function setFrom(string $email, string $name = ''): self
@@ -134,7 +133,7 @@ class Mailer
      *
      * @throws RandomException
      */
-    #[\NoDiscard]
+    #[NoDiscard]
     public function send(): bool
     {
         try {
@@ -168,7 +167,6 @@ class Mailer
         if ($this->secure === 'tls') {
             $this->sendCommand('STARTTLS');
 
-            // Явное указание современных протоколов TLS 1.2 и 1.3 для защиты от даунгрейд-атак
             $crypto_method = STREAM_CRYPTO_METHOD_TLS_CLIENT;
             if (defined('STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT')) {
                 $crypto_method |= STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
@@ -186,40 +184,47 @@ class Mailer
 
     private function getResponse(): void
     {
-        if (!is_resource($this->socket)) {
+        $socket = $this->socket;
+
+        if (!is_resource($socket)) {
             throw new RuntimeException('Сокет недоступен для чтения ответа');
         }
 
         $response = '';
-        $line = '';
+        $line = fgets($socket, 1024);
 
-        // Явная проверка на false для корректной обработки тайм-аутов и разрывов соединения
-        while (($line = fgets($this->socket, 1024)) !== false) {
+        while ($line !== false) {
             $response .= $line;
+
             if (strlen($line) >= 4 && $line[3] === ' ') {
                 break;
             }
+
+            $line = fgets($socket, 1024);
         }
 
-        if ($line === false && $response === '') {
+        if ($response === '') {
             throw new RuntimeException('Соединение разорвано сервером или истек тайм-аут чтения');
         }
 
         $this->log[] = '< ' . trim($response);
 
-        if (preg_match('/^[45]\d\d/', $response)) {
+        if (preg_match('/^[45]\d\d/', $response) === 1) {
             throw new RuntimeException('SMTP ошибка: ' . trim($response));
         }
     }
 
     private function sendCommand(string $command): void
     {
-        if (!is_resource($this->socket)) {
+        $socket = $this->socket;
+
+        if (!is_resource($socket)) {
             throw new RuntimeException('Сокет недоступен для отправки команды');
         }
 
-        fwrite($this->socket, $command . "\r\n");
+        fwrite($socket, $command . $this->crlf);
         $this->log[] = '> ' . $command;
+
         $this->getResponse();
     }
 
@@ -257,7 +262,10 @@ class Mailer
         }
 
         $this->sendCommand('DATA');
-        if (!is_resource($this->socket)) {
+
+        $socket = $this->socket;
+
+        if (!is_resource($socket)) {
             throw new RuntimeException('Сокет недоступен для отправки данных письма');
         }
 
@@ -266,7 +274,12 @@ class Mailer
         // Dot-stuffing: экранирование точек в начале строк согласно RFC 5321
         $message = preg_replace('/^(\.)/m', '..$1', $message);
 
-        fwrite($this->socket, $message . "\r\n.\r\n");
+        if ($message === null) {
+            throw new RuntimeException('Не удалось применить dot-stuffing к телу письма');
+        }
+
+        fwrite($socket, $message . $this->crlf . '.' . $this->crlf);
+
         $this->getResponse();
     }
 
@@ -275,13 +288,12 @@ class Mailer
      */
     private function buildMessage(): string
     {
-        $eol = "\r\n";
         $mixedBoundary = bin2hex(random_bytes(16));
         $altBoundary = bin2hex(random_bytes(16));
 
-        // Извлечение домена из адреса отправителя для корректного Message-ID (RFC 5322)
-        $domain = substr(strrchr($this->from, '@'), 1);
-        $hostname = ($domain !== false && $domain !== '') ? $domain : $this->getHostname();
+        $atPosition = strrchr($this->from, '@');
+        $domain = $atPosition === false ? '' : substr($atPosition, 1);
+        $hostname = $domain !== '' ? $domain : $this->getHostname();
 
         $headers = [
             'Date: ' . date('r'),
@@ -329,7 +341,6 @@ class Mailer
                 $body[] = 'Content-Disposition: attachment; filename="' . $attachment['name'] . '"';
                 $body[] = 'Content-Transfer-Encoding: base64';
                 $body[] = '';
-                // Потоковое кодирование для экономии памяти (вместо загрузки файла целиком)
                 $body[] = $this->streamBase64Encode($attachment['path']);
             }
 
@@ -339,7 +350,7 @@ class Mailer
             $body[] = '--' . $altBoundary . '--';
         }
 
-        return implode($eol, $headers) . $eol . $eol . implode($eol, $body);
+        return implode($this->crlf, $headers) . $this->crlf . $this->crlf . implode($this->crlf, $body);
     }
 
     /**
@@ -354,11 +365,13 @@ class Mailer
         }
 
         $result = '';
-        // Чтение чанками по 57 байт дает ровно 76 символов Base64 (стандарт MIME)
         while (!feof($handle)) {
             $chunk = fread($handle, 57);
             if ($chunk !== '' && $chunk !== false) {
-                $result .= chunk_split(base64_encode($chunk));
+                // Явная передача $this->crlf и удаление завершающего перевода строки
+                // для корректного склеивания через implode() без образования пустых строк перед boundary
+                $encoded = chunk_split(base64_encode($chunk), 76, $this->crlf);
+                $result .= rtrim($encoded, $this->crlf);
             }
         }
         fclose($handle);
@@ -368,9 +381,17 @@ class Mailer
 
     private function encodeHeader(string $string): string
     {
-        if (preg_match('/[^\x20-\x7E]/', $string)) {
-            return '=?' . $this->charset . '?B?' . base64_encode($string) . '?=';
+        $length = strlen($string);
+
+        for ($position = 0; $position < $length; ++$position) {
+            $code = ord($string[$position]);
+
+            // Допустимые печатные ASCII-символы: от пробела (32) до тильды (126)
+            if ($code < 32 || $code > 126) {
+                return '=?' . $this->charset . '?B?' . base64_encode($string) . '?=';
+            }
         }
+
         return $string;
     }
 
@@ -384,15 +405,24 @@ class Mailer
 
     private function buildAlternativePart(string $altBoundary, bool $hasText, bool $hasHtml): string
     {
-        $eol = "\r\n";
         $parts = [];
+
+        // Защита от генерации пустой и невалидной MIME-секции
+        if (!$hasText && !$hasHtml) {
+            $parts[] = '--' . $altBoundary;
+            $parts[] = 'Content-Type: text/plain; charset=' . $this->charset;
+            $parts[] = '';
+            $parts[] = '';
+            return implode($this->crlf, $parts);
+        }
 
         if ($hasText) {
             $parts[] = '--' . $altBoundary;
             $parts[] = 'Content-Type: text/plain; charset=' . $this->charset;
             $parts[] = 'Content-Transfer-Encoding: base64';
             $parts[] = '';
-            $parts[] = chunk_split(base64_encode($this->textBody));
+            $encoded = chunk_split(base64_encode($this->textBody), 76, $this->crlf);
+            $parts[] = rtrim($encoded, $this->crlf);
         }
 
         if ($hasHtml) {
@@ -400,10 +430,11 @@ class Mailer
             $parts[] = 'Content-Type: text/html; charset=' . $this->charset;
             $parts[] = 'Content-Transfer-Encoding: base64';
             $parts[] = '';
-            $parts[] = chunk_split(base64_encode($this->htmlBody));
+            $encoded = chunk_split(base64_encode($this->htmlBody), 76, $this->crlf);
+            $parts[] = rtrim($encoded, $this->crlf);
         }
 
-        return implode($eol, $parts);
+        return implode($this->crlf, $parts);
     }
 
     private function quit(): void
@@ -426,7 +457,6 @@ class Mailer
 
     /**
      * Очищает состояние Mailer для повторного использования.
-     * Сбрасывает отправителя для предотвращения утечек данных в long-running процессах.
      */
     public function clear(): self
     {
@@ -448,7 +478,7 @@ class Mailer
      */
     private function sanitizeHeader(string $value): string
     {
-        return str_replace(["\r", "\n"], '', $value);
+        return str_replace([chr(13), chr(10)], '', $value);
     }
 
     /**
