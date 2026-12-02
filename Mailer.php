@@ -129,9 +129,26 @@ class Mailer
 
         $name = $name !== '' ? $this->sanitizeHeader($name) : basename($filePath);
 
+        // Защита параметров заголовка: двойные кавычки и обратные слэши
+        // могут разорвать конструкции name="..." и filename="..."
+        $name = str_replace([chr(34), chr(92)], '', $name);
+
+        if ($name === '') {
+            $name = 'attachment';
+        }
+
         if ($mime === '') {
             $detectedMime = mime_content_type($filePath);
             $mime = $detectedMime !== false ? $detectedMime : 'application/octet-stream';
+        }
+
+        $mime = strtolower(trim($mime));
+
+        // Разделитель ~ не встречается в шаблоне, поэтому символ #
+        // внутри класса символов не конфликтует с границами выражения.
+        // Флаг i не нужен: тип уже приведён к нижнему регистру.
+        if (preg_match('~^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$~', $mime) !== 1) {
+            throw new InvalidArgumentException('Некорректный MIME-тип');
         }
 
         $this->attachments[] = [
@@ -242,21 +259,27 @@ class Mailer
         }
     }
 
-    private function sendCommand(string $command): void
+    private function sendCommand(string $command, bool $redact = false): void
     {
         if (!is_resource($this->socket)) {
             throw new RuntimeException('Сокет недоступен для отправки команды');
         }
 
         fwrite($this->socket, $command . $this->crlf);
-        $this->log[] = '> ' . $command;
+        $this->log[] = '> ' . ($redact ? '***' : $command);
         $this->getResponse();
     }
 
     private function getHostname(): string
     {
         $hostname = function_exists('gethostname') ? gethostname() : false;
-        return $hostname !== false ? $hostname : 'localhost';
+
+        if ($hostname === false || $hostname === '') {
+            $hostname = php_uname('n');
+        }
+
+        // FQDN по умолчанию: одиночный localhost часто отклоняется строгими MTA в EHLO
+        return $hostname !== false && $hostname !== '' ? $hostname : 'localhost.localdomain';
     }
 
     private function authenticate(): void
@@ -266,8 +289,8 @@ class Mailer
         }
 
         $this->sendCommand('AUTH LOGIN');
-        $this->sendCommand(base64_encode($this->username));
-        $this->sendCommand(base64_encode($this->password));
+        $this->sendCommand(base64_encode($this->username), true);
+        $this->sendCommand(base64_encode($this->password), true);
     }
 
     /**
@@ -294,7 +317,11 @@ class Mailer
         $message = $this->buildMessage();
 
         // Dot-stuffing: экранирование точек в начале строк согласно RFC 5321
-        $message = preg_replace('/^(\.)/m', '..$1', $message);
+        $stuffed = preg_replace('/^\./m', '..', $message);
+        if ($stuffed === null) {
+            throw new RuntimeException('Ошибка dot-stuffing');
+        }
+        $message = $stuffed;
 
         fwrite($this->socket, $message . $this->crlf . '.' . $this->crlf);
         $this->getResponse();
@@ -351,6 +378,7 @@ class Mailer
             $body[] = 'Content-Type: multipart/alternative; boundary="' . $altBoundary . '"';
             $body[] = '';
             $body[] = $this->buildAlternativePart($altBoundary, $hasText, $hasHtml);
+            $body[] = '--' . $altBoundary . '--';
             $body[] = '';
 
             foreach ($this->attachments as $attachment) {
